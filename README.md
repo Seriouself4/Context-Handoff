@@ -1,5 +1,9 @@
 # Context Handoff (EoCC v2)
 
+[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](./LICENSE)
+[![CI](https://github.com/Seriouself4/Context-Handoff/actions/workflows/ci.yml/badge.svg)](https://github.com/Seriouself4/Context-Handoff/actions/workflows/ci.yml)
+![Python 3.10+ Stdlib](https://img.shields.io/badge/python-3.10%2B%20stdlib-blue.svg)
+
 A zero-dependency Antigravity plugin and portable [agentskills.io](https://agentskills.io) Agent Skill implementing the `arXiv:2611.05306v1` (*"You Don't Need Long Context"*) compaction triad:
 
 1. **Two-Tier `(total_limit, compaction_threshold)` EoCC Guard** (`60K/45K` default) via O(1) bounded transcript tail-reads (`<=64 KB`), `$PLUGIN_DATA` atomic state persistence, inline Antigravity `metadata.user_markdown` badges, and cross-agent hook support (Antigravity, Claude Code, Gemini CLI).
@@ -24,12 +28,19 @@ Context-Handoff/
 │       ├── eocc_guard.py                    # Two-tier EoCC & LCW2->LCW1 hook engine
 │       ├── selective_read.py                # Bounded <=8,000-char reader/search CLI
 │       └── agy_new_chat.py                  # Opt-in ConversationService new-chat launcher
-└── tests/                                   # Stdlib unittest suite
+├── tests/                                   # Stdlib unittest suite
+└── LICENSE                                  # CC-BY-NC-SA-4.0 license
 ```
 
 ## Installation
 
-### Antigravity (Local Cutover or Plugin Install)
+### Antigravity Plugin
+
+```bash
+agy plugin install https://github.com/Seriouself4/Context-Handoff
+```
+
+If migrating from an older manual `~/.gemini/config/` hook/skill setup, you can also run the local cutover helper with backup & rollback support:
 
 ```bash
 # Preview local cutover into ~/.gemini/config/
@@ -46,8 +57,9 @@ python3 scripts/install_local_agy.py --rollback
 ### Portable Skill (`gh skill`)
 
 ```bash
-gh skill install ./Context-Handoff --from-local --agent claude-code
-gh skill install ./Context-Handoff --from-local --agent gemini-cli
+gh skill install Seriouself4/Context-Handoff context-handoff --agent claude-code
+gh skill install Seriouself4/Context-Handoff context-handoff --agent gemini-cli
+gh skill install Seriouself4/Context-Handoff context-handoff --agent codex
 ```
 
 See [cross-agent-hooks.md](./skills/context-handoff/references/cross-agent-hooks.md) for wiring `eocc_guard.py` into Claude Code or Gemini CLI settings.
@@ -81,4 +93,6 @@ gh skill publish . --dry-run
 
 ## License
 
-MIT
+Licensed under **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (`CC-BY-NC-SA-4.0`)** — see [LICENSE](./LICENSE).
+
+You are free to use, copy, modify, and redistribute this work with attribution under the same license for **non-commercial purposes**. Commercial use or selling is prohibited without separate permission from the author.

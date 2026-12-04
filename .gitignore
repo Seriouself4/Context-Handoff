@@ -16,3 +16,6 @@ Thumbs.db
 
 # Generated handoff briefs
 .agents/handoffs/
+
+# Local planning specs
+specs/

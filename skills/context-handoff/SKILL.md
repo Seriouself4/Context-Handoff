@@ -4,7 +4,7 @@ description: >-
   Generate compact, drift-free fresh-context handoff briefs and bounded selective-reading workflows
   based on NVIDIA's "You don't need long context" (arXiv:2611.05306). Use when handing off work,
   resetting a long chat, preparing a prompt for next upgrades, or handling EoCC context limits.
-license: MIT
+license: CC-BY-NC-SA-4.0
 ---
 
 # Context Handoff
