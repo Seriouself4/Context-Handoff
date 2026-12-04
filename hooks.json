@@ -1,0 +1,23 @@
+{
+  "eocc-context-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./skills/context-handoff/scripts/eocc_guard.py",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./skills/context-handoff/scripts/eocc_guard.py --event PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

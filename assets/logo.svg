@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Context Handoff (EoCC)">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#0F172A"/>
+  <rect x="6" y="6" width="52" height="52" rx="12" fill="none" stroke="#38BDF8" stroke-width="2" stroke-opacity="0.35"/>
+  <path d="M18 22h18c3.5 0 6 2.5 6 6v4" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>
+  <path d="M36 27l6 6 6-6" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M46 42H28c-3.5 0-6-2.5-6-6v-4" fill="none" stroke="#34D399" stroke-width="4" stroke-linecap="round"/>
+  <path d="M16 37l6-6 6 6" fill="none" stroke="#34D399" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="3.5" fill="#F8FAFC"/>
+</svg>

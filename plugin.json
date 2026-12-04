@@ -1,0 +1,13 @@
+{
+  "name": "context-handoff",
+  "displayName": "Context Handoff (EoCC)",
+  "version": "2.0.0",
+  "description": "Two-tier EoCC context guard, bounded LCW1 selective reading, and arXiv:2611.05306v1 handoff briefs for Antigravity and portable agent hosts.",
+  "logo": "assets/logo.svg",
+  "author": "Seriouself4",
+  "repository": "https://github.com/Seriouself4/Context-Handoff",
+  "suggestedPrompts": [
+    "Use context-handoff to write a fresh-context handoff brief for the next upgrades",
+    "Read this large log or PDF selectively with bounded chunks via context-handoff"
+  ]
+}
