@@ -32,7 +32,7 @@ Antigravity native plugins read `hooks.json` at the plugin root (`$PLUGIN_ROOT/h
 }
 ```
 
-- **EoCC output:** Emits `injectSteps` with `systemMessage.metadata.user_markdown` so the UI shows a compact 1-line inline status badge while the model receives the relay instruction.
+- **EoCC output:** Emits `injectSteps` with `{"systemMessage": {"systemMessage": "..."}}` (re-warning every `+15K` tokens above `total_limit` via `EOCC_HARD_REWARN_STEP`, configurable or `0` to disable). Inline `metadata.user_markdown` is opt-in via `EOCC_AGY_USER_MARKDOWN=1` because Antigravity CLI's current `proto_utils.go` panics on string-valued `metadata` maps.
 - **LCW2 output:** Uses `decision: "allow"` + shallow `overwrite: {"StartLine": 1, "EndLine": N}` for multi-line oversized text reads, and `decision: "deny"` for oversized/multi-page PDFs or single-line minified blobs.
 
 ## 2. Claude Code (`.claude/settings.json`)

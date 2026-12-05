@@ -6,7 +6,7 @@
 
 A zero-dependency Antigravity plugin and portable [agentskills.io](https://agentskills.io) Agent Skill implementing the `arXiv:2611.05306v1` (*"You Don't Need Long Context"*) compaction triad:
 
-1. **Two-Tier `(total_limit, compaction_threshold)` EoCC Guard** (`60K/45K` default) via O(1) bounded transcript tail-reads (`<=64 KB`), `$PLUGIN_DATA` atomic state persistence, inline Antigravity `metadata.user_markdown` badges, and cross-agent hook support (Antigravity, Claude Code, Gemini CLI).
+1. **Two-Tier `(total_limit, compaction_threshold)` EoCC Guard** (`60K/45K` default, `+15K` hard-limit re-warn step) via O(1) bounded transcript tail-reads (`<=64 KB`), `$PLUGIN_DATA` atomic state persistence, and cross-agent hook support (Antigravity, Claude Code, Gemini CLI).
 2. **LCW2 → LCW1 Oversized Input Protection** via `PreToolUse` gating on unbounded text/JSONL/PDF reads and `selective_read.py` (`<=8,000`-char windowed reads, regex search, transcript summaries, and `pdftotext` page ranges).
 3. **Anti-Drift Appendix A & G Compaction Briefs + Host-Adaptive Relay** supporting in-turn subagent offload, `.agents/handoffs/latest.md` export, and opt-in `agy_new_chat.py` (`ConversationService/CreateConversation`).
 

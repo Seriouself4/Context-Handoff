@@ -18,6 +18,7 @@ from typing import Any
 
 DEFAULT_TOTAL_LIMIT = 60000
 DEFAULT_THRESHOLD = 45000
+DEFAULT_HARD_REWARN_STEP = 15000
 
 REGIME_PRESETS: dict[str, tuple[int, int]] = {
     "60k/45k": (60000, 45000),
@@ -256,24 +257,51 @@ def _state_file(state_dir: pathlib.Path, conv_id: str) -> pathlib.Path:
     return state_dir / f"{safe_id}.json"
 
 
-def _read_state(path: pathlib.Path) -> str:
+def _resolve_hard_rewarn_step() -> int:
+    """Resolve token delta before re-warning in `hard_warned` state (0 disables)."""
+    raw = os.environ.get("EOCC_HARD_REWARN_STEP")
+    if raw is None or not raw.strip():
+        return DEFAULT_HARD_REWARN_STEP
+    try:
+        val = int(raw.strip())
+        return val if val > 0 else 0
+    except ValueError:
+        return DEFAULT_HARD_REWARN_STEP
+
+
+def _read_state_record(path: pathlib.Path) -> tuple[str, int]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         state = data.get("state")
         if state in ("idle", "soft_warned", "hard_warned"):
-            return state
-    except (OSError, json.JSONDecodeError, AttributeError):
+            raw_warned = data.get("last_warned_tokens")
+            if raw_warned is None:
+                raw_warned = data.get("tokens")
+            warned_tokens = int(raw_warned) if isinstance(raw_warned, (int, float)) else 0
+            return state, max(0, warned_tokens)
+    except (OSError, json.JSONDecodeError, AttributeError, ValueError, TypeError):
         pass
-    return "idle"
+    return "idle", 0
+
+
+def _read_state(path: pathlib.Path) -> str:
+    state, _ = _read_state_record(path)
+    return state
 
 
 def _write_state_atomic(
-    path: pathlib.Path, state: str, tokens: int, threshold: int, total_limit: int
+    path: pathlib.Path,
+    state: str,
+    tokens: int,
+    threshold: int,
+    total_limit: int,
+    last_warned_tokens: int | None = None,
 ) -> None:
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     payload = {
         "state": state,
         "tokens": tokens,
+        "last_warned_tokens": tokens if last_warned_tokens is None else last_warned_tokens,
         "threshold": threshold,
         "total_limit": total_limit,
         "updated_at": round(time.time(), 3),
@@ -348,16 +376,15 @@ def _format_eocc_output(
         )
 
     if host == "agy":
-        return {
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": msg,
-                        "metadata": {"user_markdown": badge},
-                    }
-                }
-            ]
-        }
+        # Note: Antigravity CLI's PreInvocation hook runner currently panics in
+        # proto_utils.go when systemMessage.metadata contains string map entries
+        # ("type mismatch: cannot convert string to message"), silently dropping
+        # the entire injectSteps payload. Keep metadata omitted by default and
+        # opt-in via EOCC_AGY_USER_MARKDOWN=1 once fixed upstream.
+        sys_msg: dict[str, Any] = {"systemMessage": msg}
+        if os.environ.get("EOCC_AGY_USER_MARKDOWN") == "1":
+            sys_msg["metadata"] = {"user_markdown": badge}
+        return {"injectSteps": [{"systemMessage": sys_msg}]}
 
     event_name = str(
         payload.get("hook_event_name")
@@ -389,22 +416,32 @@ def _handle_pre_invocation(payload: dict[str, Any], host: str) -> dict[str, Any]
 
     state_dir = resolve_state_dir()
     state_path = _state_file(state_dir, conv_id)
-    prev_state = _read_state(state_path)
+    prev_state, prev_warned_tokens = _read_state_record(state_path)
 
     if tokens < reset_below:
         if prev_state != "idle":
-            _write_state_atomic(state_path, "idle", tokens, threshold, total_limit)
+            _write_state_atomic(
+                state_path, "idle", tokens, threshold, total_limit, last_warned_tokens=0
+            )
         return {}
 
     if tokens >= total_limit:
-        if prev_state != "hard_warned":
-            _write_state_atomic(state_path, "hard_warned", tokens, threshold, total_limit)
+        rewarn_step = _resolve_hard_rewarn_step()
+        should_warn = prev_state != "hard_warned" or (
+            rewarn_step > 0 and tokens >= prev_warned_tokens + rewarn_step
+        )
+        if should_warn:
+            _write_state_atomic(
+                state_path, "hard_warned", tokens, threshold, total_limit, last_warned_tokens=tokens
+            )
             return _format_eocc_output(host, payload, "hard", tokens, threshold, total_limit)
         return {}
 
     if tokens >= threshold:
         if prev_state == "idle":
-            _write_state_atomic(state_path, "soft_warned", tokens, threshold, total_limit)
+            _write_state_atomic(
+                state_path, "soft_warned", tokens, threshold, total_limit, last_warned_tokens=tokens
+            )
             return _format_eocc_output(host, payload, "soft", tokens, threshold, total_limit)
         return {}
 

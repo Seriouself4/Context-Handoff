@@ -158,13 +158,14 @@ class TestEoCCStateMachineAndHostContracts(unittest.TestCase):
                 )
                 self.assertEqual(eocc_guard.process_payload(payload), {})
 
-                # 2) Cross soft threshold (45k) -> soft_warned + badge
+                # 2) Cross soft threshold (45k) -> soft_warned (no metadata by default)
                 _write_transcript_lines(
                     tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 46000}]
                 )
                 soft_out = eocc_guard.process_payload(payload)
                 sys_msg = soft_out["injectSteps"][0]["systemMessage"]
-                self.assertIn("EoCC Soft Threshold", sys_msg["metadata"]["user_markdown"])
+                self.assertNotIn("metadata", sys_msg)
+                self.assertIn("EoCC Soft Compaction", sys_msg["systemMessage"])
                 self.assertIn("46,000", sys_msg["systemMessage"])
 
                 state_file = plugin_data / "eocc-state" / "conv-123.json"
@@ -177,16 +178,35 @@ class TestEoCCStateMachineAndHostContracts(unittest.TestCase):
                 )
                 self.assertEqual(eocc_guard.process_payload(payload), {})
 
-                # 4) Cross hard limit (60k) -> hard_warned + badge
+                # 4) Cross hard limit (60k) -> hard_warned (no metadata by default)
                 _write_transcript_lines(
                     tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 61000}]
                 )
                 hard_out = eocc_guard.process_payload(payload)
                 hard_msg = hard_out["injectSteps"][0]["systemMessage"]
-                self.assertIn("EoCC Hard Limit", hard_msg["metadata"]["user_markdown"])
+                self.assertNotIn("metadata", hard_msg)
+                self.assertIn("EoCC Hard Limit", hard_msg["systemMessage"])
                 self.assertEqual(json.loads(state_file.read_text())["state"], "hard_warned")
 
-                # 5) Repeated turn still hard_warned -> {}
+                # 5) Repeated turn within +15K step -> suppressed {}
+                _write_transcript_lines(
+                    tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 68000}]
+                )
+                self.assertEqual(eocc_guard.process_payload(payload), {})
+
+                # 5b) Continued growth >= +15K above last hard warning -> re-warns
+                _write_transcript_lines(
+                    tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 76000}]
+                )
+                rewarn_out = eocc_guard.process_payload(payload)
+                rewarn_msg = rewarn_out["injectSteps"][0]["systemMessage"]
+                self.assertIn("EoCC Hard Limit", rewarn_msg["systemMessage"])
+                self.assertIn("76,000", rewarn_msg["systemMessage"])
+                self.assertEqual(
+                    json.loads(state_file.read_text())["last_warned_tokens"], 76000
+                )
+
+                # 5c) Within +15K of new 76k watermark -> suppressed {}
                 self.assertEqual(eocc_guard.process_payload(payload), {})
 
                 # 6) Drop below 0.8 * threshold (36k) -> re-arm to idle
@@ -202,6 +222,35 @@ class TestEoCCStateMachineAndHostContracts(unittest.TestCase):
                 )
                 rearmed_out = eocc_guard.process_payload(payload)
                 self.assertIn("injectSteps", rearmed_out)
+
+    def test_hard_rewarn_disable_and_opt_in_user_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp) / "transcript.jsonl"
+            plugin_data = pathlib.Path(tmp) / "pdata"
+            payload = {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-optin",
+                "transcriptPath": str(tpath),
+            }
+            _write_transcript_lines(
+                tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 62000}]
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PLUGIN_DATA": str(plugin_data),
+                    "EOCC_HARD_REWARN_STEP": "0",
+                    "EOCC_AGY_USER_MARKDOWN": "1",
+                },
+                clear=True,
+            ):
+                first = eocc_guard.process_payload(payload)
+                sys_msg = first["injectSteps"][0]["systemMessage"]
+                self.assertIn("EoCC Hard Limit", sys_msg["metadata"]["user_markdown"])
+                _write_transcript_lines(
+                    tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 95000}]
+                )
+                self.assertEqual(eocc_guard.process_payload(payload), {})
 
     def test_eocc_state_dir_precedence_and_claude_gemini_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
