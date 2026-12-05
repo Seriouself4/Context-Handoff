@@ -92,6 +92,16 @@ class TestAgyNewChat(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--environment-id requires --project-id", err.getvalue())
 
+    def test_model_tier_alias_pro_passes_through(self) -> None:
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(sys, "stdin", io.StringIO("Handoff body")):
+                with redirect_stdout(out):
+                    rc = agy_new_chat.main(["--stdin", "--model", "pro", "--dry-run"])
+        self.assertEqual(rc, 0)
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan["createRequest"]["model"], "pro")
+
 
 if __name__ == "__main__":
     unittest.main()

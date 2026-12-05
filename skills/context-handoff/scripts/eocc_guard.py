@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import time
 from typing import Any
@@ -31,6 +32,24 @@ _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z0-9_])")
 _PDF_COUNT_RE = re.compile(rb"/Count\s+(\d+)")
 
 READ_TOOLS = {"read_file", "view_file", "Read"}
+_READ_TOOLS = frozenset({"read_file", "view_file", "read"})
+_TIER2_WRITE_TOOLS = frozenset({"write_file", "write_to_file", "write"})
+_TIER2_BLOCKED_TOOLS = (
+    _READ_TOOLS
+    | _TIER2_WRITE_TOOLS
+    | frozenset(
+        {
+            "edit_file",
+            "edit",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "replace",
+            "run_command",
+            "bash",
+            "run_shell_command",
+        }
+    )
+)
 TEXT_HEAD_BYTES = 16384
 MAX_SAFE_LINES = 200
 MAX_SAFE_CHARS = 8000
@@ -269,18 +288,27 @@ def _resolve_hard_rewarn_step() -> int:
         return DEFAULT_HARD_REWARN_STEP
 
 
-def _read_state_record(path: pathlib.Path) -> tuple[str, int]:
+def _read_state_json(path: pathlib.Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        state = data.get("state")
-        if state in ("idle", "soft_warned", "hard_warned"):
-            raw_warned = data.get("last_warned_tokens")
-            if raw_warned is None:
-                raw_warned = data.get("tokens")
-            warned_tokens = int(raw_warned) if isinstance(raw_warned, (int, float)) else 0
-            return state, max(0, warned_tokens)
-    except (OSError, json.JSONDecodeError, AttributeError, ValueError, TypeError):
-        pass
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return None
+
+
+def _read_state_record(path: pathlib.Path) -> tuple[str, int]:
+    data = _read_state_json(path)
+    if data is not None:
+        try:
+            state = data.get("state")
+            if state in ("idle", "soft_warned", "hard_warned"):
+                raw_warned = data.get("last_warned_tokens")
+                if raw_warned is None:
+                    raw_warned = data.get("tokens")
+                warned_tokens = int(raw_warned) if isinstance(raw_warned, (int, float)) else 0
+                return state, max(0, warned_tokens)
+        except (AttributeError, ValueError, TypeError):
+            pass
     return "idle", 0
 
 
@@ -350,6 +378,12 @@ def _format_eocc_output(
     host: str, payload: dict[str, Any], tier: str, tokens: int, threshold: int, total_limit: int
 ) -> dict[str, Any]:
     if tier == "hard":
+        step = _resolve_hard_rewarn_step()
+        tier2_note = (
+            f" Continuing past +{step:,} ({total_limit + step:,}) triggers the Tier-2 PreToolUse circuit breaker."
+            if step > 0
+            else ""
+        )
         badge = (
             f"> **EoCC Hard Limit** `{tokens:,} / {total_limit:,}` tokens — "
             "pause new edits and relay via `context-handoff`."
@@ -358,8 +392,11 @@ def _format_eocc_output(
             f"[EoCC Hard Limit: {tokens:,} tokens >= {total_limit:,} total limit (soft {threshold:,})] "
             "If you are ready to deliver the final answer with no more tool calls, finish directly. "
             "Otherwise, stop new edits/exploration immediately and compile a compact `context-handoff` brief (~300-600 words): "
-            "(1) Root conversation: do NOT ask the user to /clear—pass the brief to "
-            "`invoke_subagent(TypeName='self', Workspace='inherit', Prompt=<handoff brief>)` (or native `Task`/subagent tool on non-AGY hosts). "
+            "(1) Root/coordinator: do NOT ask the user to /clear—call "
+            '`invoke_subagent(TypeName="self", Model="pro", Workspace="inherit", Prompt=<compact handoff brief>)` '
+            "(or native `Task`/subagent tool on non-AGY hosts) and stop root tool calls immediately "
+            '(`Model="pro"` prevents `Orchestrator (Carbon)` downgrade to `hydrogen-high`).'
+            f"{tier2_note} "
             "(2) Subagent: return the handoff brief directly to your parent agent as your final message for auto-respawn."
         )
     else:
@@ -371,8 +408,10 @@ def _format_eocc_output(
             f"[EoCC Soft Compaction: {tokens:,} tokens >= {threshold:,} threshold (hard limit {total_limit:,})] "
             "Wrap up only the immediate in-flight step if nearly complete; otherwise pause new multi-step work "
             "and prepare a compact `context-handoff` brief (~300-600 words) to relay cleanly to a fresh subagent "
-            "(`invoke_subagent(TypeName='self', Workspace='inherit')` on root AGY, `Task`/subagent on other hosts, "
-            "or return brief to parent if you are a subagent)."
+            '(`invoke_subagent(TypeName="self", Model="pro", Workspace="inherit")` on root AGY, `Task`/subagent on other hosts, '
+            "or return brief to parent if you are a subagent). "
+            'Coordinators: delegate code reads (`research`, `Model="flash"`) and leaf phase edits '
+            '(`self`, `Workspace="inherit"`, `<=200`-word replies) to stay under 45K, or relay cleanly before 60K.'
         )
 
     if host == "agy":
@@ -448,8 +487,66 @@ def _handle_pre_invocation(payload: dict[str, Any], host: str) -> dict[str, Any]
     return {}
 
 
-def _selective_read_path() -> str:
+def _selective_read_path(payload: dict[str, Any] | None = None) -> str:
     return str(pathlib.Path(__file__).resolve().with_name("selective_read.py"))
+
+
+def _is_handoff_latest_path(raw_path: str, payload: dict[str, Any]) -> bool:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    candidate = raw_path.strip()
+    base = ""
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        base = cwd.strip()
+    else:
+        workspaces = payload.get("workspacePaths")
+        if isinstance(workspaces, list):
+            for ws in workspaces:
+                if isinstance(ws, str) and ws.strip():
+                    base = ws.strip()
+                    break
+    if not os.path.isabs(candidate) and base:
+        candidate = os.path.join(base, candidate)
+    norm = os.path.normpath(candidate)
+    parts = pathlib.Path(norm).parts
+    return len(parts) >= 3 and parts[-3:] == (".agents", "handoffs", "latest.md")
+
+
+def _resolve_pre_tool_tokens(payload: dict[str, Any]) -> int:
+    conversation_id = (
+        payload.get("conversationId")
+        or payload.get("conversation_id")
+        or payload.get("session_id")
+    )
+    transcript_path = payload.get("transcriptPath") or payload.get("transcript_path")
+    state_dir = resolve_state_dir()
+    record = (
+        _read_state_json(_state_file(state_dir, str(conversation_id)))
+        if conversation_id
+        else None
+    )
+    raw_tokens = record.get("tokens") if isinstance(record, dict) else None
+    state_tokens = (
+        int(raw_tokens)
+        if isinstance(raw_tokens, (int, float)) and not isinstance(raw_tokens, bool)
+        else None
+    )
+    total_limit, _, _ = resolve_regime()
+    step = _resolve_hard_rewarn_step()
+    tier2_limit = total_limit + step
+
+    if state_tokens is not None:
+        if state_tokens >= tier2_limit:
+            return state_tokens
+        if isinstance(record, dict) and record.get("state") == "hard_warned" and transcript_path:
+            tail = latest_active_tokens(str(transcript_path))
+            return max(state_tokens, tail or 0)
+        return state_tokens
+
+    if transcript_path:
+        return latest_active_tokens(str(transcript_path)) or 0
+    return 0
 
 
 def _allow_tool(host: str) -> dict[str, Any]:
@@ -518,18 +615,54 @@ def _inspect_text_bounds(path: str) -> tuple[bool, int]:
 
 
 def _handle_pre_tool_use(payload: dict[str, Any], host: str) -> dict[str, Any]:
-    if os.environ.get("EOCC_ALLOW_RAW_READ") == "1":
-        return _allow_tool(host)
-
     if "toolCall" in payload and isinstance(payload.get("toolCall"), dict):
         tool_call = payload["toolCall"]
-        tool_name = str(tool_call.get("name") or "")
+        tool_name = str(tool_call.get("name") or "").strip().lower()
         tool_args = tool_call.get("args") or {}
     else:
-        tool_name = str(payload.get("tool_name") or "")
+        tool_name = str(payload.get("tool_name") or "").strip().lower()
         tool_args = payload.get("tool_input") or {}
 
-    if tool_name not in READ_TOOLS or not isinstance(tool_args, dict):
+    if not isinstance(tool_args, dict):
+        tool_args = {}
+
+    # Step A: Tier-2 Circuit Breaker (before LCW1 read checks).
+    if tool_name in _TIER2_BLOCKED_TOOLS and os.environ.get("EOCC_ALLOW_PAST_HARD") != "1":
+        hard_rewarn_step = _resolve_hard_rewarn_step()
+        if hard_rewarn_step > 0:
+            total_limit, _, _ = resolve_regime()
+            tier2_limit = total_limit + hard_rewarn_step
+            tokens = _resolve_pre_tool_tokens(payload)
+            if tokens >= tier2_limit:
+                raw_target = next(
+                    (
+                        tool_args.get(k)
+                        for k in ("Path", "AbsolutePath", "TargetFile", "file_path", "path")
+                        if tool_args.get(k)
+                    ),
+                    None,
+                )
+                if (
+                    tool_name in _TIER2_WRITE_TOOLS
+                    and raw_target
+                    and _is_handoff_latest_path(str(raw_target), payload)
+                ):
+                    return _allow_tool(host)
+                reason = (
+                    f"EoCC Tier-2 circuit breaker blocked '{tool_name}' at {tokens:,} tokens "
+                    f"(>= {tier2_limit:,} = {total_limit:,} hard limit + {hard_rewarn_step:,} grace). "
+                    "Stop editing/reading/running commands and relay immediately: root/coordinator calls "
+                    'invoke_subagent(TypeName="self", Model="pro", Workspace="inherit", Prompt=<handoff brief>) '
+                    "and stops; subagents return a compact handoff brief to their parent; or write "
+                    ".agents/handoffs/latest.md for explicit user handoff. (Emergency override: EOCC_ALLOW_PAST_HARD=1)"
+                )
+                return _deny_tool(host, reason)
+
+    # Step B: Only read tools proceed to LCW1 read checks.
+    if tool_name not in _READ_TOOLS:
+        return _allow_tool(host)
+
+    if os.environ.get("EOCC_ALLOW_RAW_READ") == "1":
         return _allow_tool(host)
 
     raw_path = (
@@ -555,7 +688,8 @@ def _handle_pre_tool_use(payload: dict[str, Any], host: str) -> dict[str, Any]:
     except OSError:
         return _allow_tool(host)
 
-    sr = _selective_read_path()
+    sel_read = shlex.quote(_selective_read_path(payload))
+    quoted_target = shlex.quote(str(path))
 
     if path.lower().endswith(".pdf"):
         pdf_max = _parse_positive_int(os.environ.get("EOCC_PDF_MAX_BYTES")) or 204800
@@ -563,10 +697,10 @@ def _handle_pre_tool_use(payload: dict[str, Any], host: str) -> dict[str, Any]:
         if not oversized:
             return _allow_tool(host)
         reason = (
-            f"LCW2->LCW1 guard blocked raw PDF read ({why}). "
-            f'Run: python3 {sr} "{path}" --offset 0 --limit 8000 '
-            f'(or add --search "<pattern>" / --pages 1-5). '
-            "Set EOCC_ALLOW_RAW_READ=1 only if a raw read is explicitly required."
+            f"LCW2->LCW1 guard blocked raw PDF read on {path} ({size:,} bytes). "
+            "Do not bypass with pdftotext in shell. "
+            f"Run: python3 {sel_read} {quoted_target} --pages 1-5 --offset 0 --limit 8000 "
+            '(or add --search "<term>"). Override only if explicitly required: EOCC_ALLOW_RAW_READ=1.'
         )
         return _deny_tool(host, reason)
 
@@ -586,14 +720,15 @@ def _handle_pre_tool_use(payload: dict[str, Any], host: str) -> dict[str, Any]:
 
     giant_single_line, safe_end_line = _inspect_text_bounds(path)
     if giant_single_line:
-        extra = " --transcript-summary" if path.lower().endswith(".jsonl") else ""
         reason = (
-            f"LCW2->LCW1 guard blocked unbounded read on minified/single-line file ({size:,} bytes, line 1 > {MAX_SAFE_CHARS} chars). "
-            f'Run: python3 {sr} "{path}" --offset 0 --limit 8000{extra} '
-            f'or --search "<pattern>". Set EOCC_ALLOW_RAW_READ=1 to bypass.'
+            f"LCW2->LCW1 guard blocked unbounded read on minified/single-line/JSONL file {path} ({size:,} bytes). "
+            f"Run: python3 {sel_read} {quoted_target} --transcript-summary or "
+            f'python3 {sel_read} {quoted_target} --search "<pattern>" --limit 8000. '
+            "Override only if explicitly required: EOCC_ALLOW_RAW_READ=1."
         )
         return _deny_tool(host, reason)
 
+    sr = _selective_read_path(payload)
     if host == "agy":
         return {
             "decision": "allow",

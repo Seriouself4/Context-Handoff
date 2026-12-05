@@ -23,7 +23,8 @@ Generate a concise (~300–600 words), forward-looking execution brief so a **fr
 
 | Trigger / Situation | Antigravity (AGY) | Claude Code / Gemini CLI / Codex |
 | :--- | :--- | :--- |
-| **Auto EoCC trigger (root turn, work remains)** | Do **not** ask the user to `/clear`. Call `invoke_subagent(TypeName="self", Workspace="inherit", Prompt=<brief>)` immediately. | Do **not** ask the user to reset. Delegate the brief via the native `Task` or subagent tool in the same workspace. |
+| **Thin `depth=0` Coordinator + Leaf Workers (`<45K`)** | Keep root `<45K` (read only spec/plan headings). Route read-only codebase lookups to `research` (`Model="flash"`); delegate phase edits and build-test debugging to leaf `self` workers (`Workspace="inherit"`, `<=200`-word completion replies, no sub-orchestration). | Keep the main session thin; delegate scoped exploration or phase edits to leaf `Task`/subagent workers returning concise summaries. |
+| **In-Tree Successor Coordinator Relay (`>=60K`, root turn)** | Do **not** ask the user to `/clear`. Call `invoke_subagent(TypeName="self", Model="pro", Workspace="inherit", Prompt=<brief>)` and stop root tool calls (`Model="inherit"` under `Orchestrator (Carbon)` pins `depth>=1` children to `hydrogen-high`). | Do **not** ask the user to reset. Delegate the brief via the native `Task` or subagent tool in the same workspace. |
 | **Auto EoCC trigger (subagent turn)** | Return the handoff brief directly to the parent agent as your final message for auto-respawn. | Return the handoff brief directly to the parent agent for respawn. |
 | **Explicit user handoff request** | Write `.agents/handoffs/latest.md` and emit **one** zero-edit fenced `markdown` code block. | Write `.agents/handoffs/latest.md` and emit **one** zero-edit fenced `markdown` code block. |
 | **User explicitly asks to open a new top-level chat** | Pipe `.agents/handoffs/latest.md` to `./scripts/agy_new_chat.py` (see below). | Tell the user to paste the single fenced `markdown` block into a new session. |
@@ -33,14 +34,14 @@ Generate a concise (~300–600 words), forward-looking execution brief so a **fr
 Invoke [agy_new_chat.py](./scripts/agy_new_chat.py) **only** when the user explicitly asks to launch or open a new top-level conversation (never for routine mid-task relays). It uses `$ANTIGRAVITY_LS_ADDRESS`, `$ANTIGRAVITY_CSRF_TOKEN`, and `$ANTIGRAVITY_PROJECT_ID`:
 
 ```bash
-python3 ./scripts/agy_new_chat.py --brief-file .agents/handoffs/latest.md --title "Continue: <task>"
+python3 ./scripts/agy_new_chat.py --brief-file .agents/handoffs/latest.md --title "Continue: <task>" --model pro
 ```
 
-Pass `--archive-current` **only** if the user explicitly asks to archive the current chat. Use `--dry-run` to inspect the redacted HTTP request plan without mutating sessions.
+Pass `--model <model-id-or-tier>` (e.g. `--model pro` or an explicit model ID) for `depth=0` `Orchestrator (Carbon)` rollovers—if omitted, `CreateConversation` defaults to `"flash"`. Pass `--archive-current` **only** if the user explicitly asks to archive the current chat. Use `--dry-run` to inspect the redacted HTTP request plan without mutating sessions.
 
 ## LCW1 Selective Reading
 
-For large logs, prior `transcript.jsonl` files, or multi-page/large PDFs (`>200 KB`), use [selective_read.py](./scripts/selective_read.py) instead of unbounded raw file reads. All outputs are hard-capped at `<=8,000` characters with `[chars X..Y of N | next_offset=Y]` headers:
+For large logs, prior `transcript.jsonl` files, or multi-page/large PDFs (`>200 KB`), use [selective_read.py](./scripts/selective_read.py) instead of unbounded raw file reads or shell `pdftotext` workarounds. All outputs are hard-capped at `<=8,000` characters with `[chars X..Y of N | next_offset=Y]` headers:
 
 ```bash
 # Read bounded window (<=8000 chars)
@@ -52,11 +53,13 @@ python3 ./scripts/selective_read.py /path/to/file --search "ERROR|FAIL" --contex
 # Compact turn-by-turn JSONL transcript index
 python3 ./scripts/selective_read.py /path/to/transcript.jsonl --transcript-summary --offset 0 --limit 8000
 
-# Specific PDF page range (requires pdftotext)
-python3 ./scripts/selective_read.py /path/to/paper.pdf --pages 1-4 --offset 0 --limit 8000
+# Specific PDF page range (runnable hint when raw PDF reads are denied)
+python3 ./scripts/selective_read.py /path/to/paper.pdf --pages 1-5 --offset 0 --limit 8000
 ```
 
-See [arXiv:2611.05306 Regimes](./references/arxiv-2611-05306-regimes.md) for EoCC two-tier threshold tuning (`EOCC_REGIME`, `EOCC_TOTAL_LIMIT`, `EOCC_TOKEN_THRESHOLD`) and `EOCC_ALLOW_RAW_READ=1`, and [Cross-Agent Hooks](./references/cross-agent-hooks.md) for wiring [eocc_guard.py](./scripts/eocc_guard.py) into Antigravity, Claude Code, or Gemini CLI.
+Past the **Tier-2 `PreToolUse` circuit breaker** (`total_limit + hard_rewarn_step`, default `75K`), `eocc_guard.py` denies read/edit/write/`run_command` tools except writes to `.agents/handoffs/latest.md` (override only via `EOCC_ALLOW_PAST_HARD=1` or disable with `EOCC_HARD_REWARN_STEP=0`) so the agent relays immediately via `invoke_subagent` or handoff export.
+
+See [arXiv:2611.05306 Regimes](./references/arxiv-2611-05306-regimes.md) for EoCC two-tier threshold tuning (`EOCC_REGIME`, `EOCC_TOTAL_LIMIT`, `EOCC_TOKEN_THRESHOLD`, `EOCC_HARD_REWARN_STEP`) and `EOCC_ALLOW_RAW_READ=1`, and [Cross-Agent Hooks](./references/cross-agent-hooks.md) for wiring [eocc_guard.py](./scripts/eocc_guard.py) into Antigravity, Claude Code, or Gemini CLI.
 
 ## Appendix A & G Handoff Brief Template
 

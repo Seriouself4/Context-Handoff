@@ -101,7 +101,10 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--brief-file", help="Path to handoff markdown file")
     src.add_argument("--stdin", action="store_true", help="Read handoff brief from stdin")
     parser.add_argument("--title", help="Optional conversation title")
-    parser.add_argument("--model", help="Optional model tier alias or model ID")
+    parser.add_argument(
+        "--model",
+        help="Optional model tier alias ('flash_lite', 'flash', 'pro') or model ID (CreateConversation defaults to 'flash' if omitted)",
+    )
     parser.add_argument("--tag", action="append", default=[], help="Tag to attach (repeatable)")
     parser.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID")
     parser.add_argument("--environment-id", help="Execution environment ID (requires project ID)")

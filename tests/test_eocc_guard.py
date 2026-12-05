@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import sys
 import tempfile
 import unittest
@@ -186,6 +187,7 @@ class TestEoCCStateMachineAndHostContracts(unittest.TestCase):
                 hard_msg = hard_out["injectSteps"][0]["systemMessage"]
                 self.assertNotIn("metadata", hard_msg)
                 self.assertIn("EoCC Hard Limit", hard_msg["systemMessage"])
+                self.assertIn('Model="pro"', hard_msg["systemMessage"])
                 self.assertEqual(json.loads(state_file.read_text())["state"], "hard_warned")
 
                 # 5) Repeated turn within +15K step -> suppressed {}
@@ -397,6 +399,12 @@ class TestPreToolUseLCW2Guard(unittest.TestCase):
                 self.assertEqual(res["decision"], "deny")
                 self.assertIn("selective_read.py", res["reason"])
                 self.assertIn("--transcript-summary", res["reason"])
+                self.assertIn("--search", res["reason"])
+                expected_cmd_prefix = (
+                    f"python3 {shlex.quote(str(SCRIPTS_DIR / 'selective_read.py'))} "
+                    f"{shlex.quote(str(minified))}"
+                )
+                self.assertIn(expected_cmd_prefix, res["reason"])
 
     def test_pdf_gating_and_bypass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,6 +439,13 @@ class TestPreToolUseLCW2Guard(unittest.TestCase):
                     )
                     self.assertEqual(res["decision"], "deny")
                     self.assertIn("selective_read.py", res["reason"])
+                    self.assertIn("--pages 1-5 --offset 0 --limit 8000", res["reason"])
+                    self.assertIn("pdftotext", res["reason"])
+                    expected_cmd = (
+                        f"python3 {shlex.quote(str(SCRIPTS_DIR / 'selective_read.py'))} "
+                        f"{shlex.quote(str(p))} --pages 1-5 --offset 0 --limit 8000"
+                    )
+                    self.assertIn(expected_cmd, res["reason"])
 
             with mock.patch.dict(os.environ, {"EOCC_ALLOW_RAW_READ": "1"}, clear=True):
                 self.assertEqual(
@@ -458,6 +473,215 @@ class TestPreToolUseLCW2Guard(unittest.TestCase):
                     rc_tool = eocc_guard.main(["--event", "PreToolUse"])
             self.assertEqual(rc_tool, 0)
             self.assertEqual(json.loads(buf_tool.getvalue()), {"decision": "allow"})
+
+    def test_non_read_tools_skip_lcw1_checks_under_75k(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp) / "transcript.jsonl"
+            _write_transcript_lines(tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 50000}])
+            big_pdf = pathlib.Path(tmp) / "big.pdf"
+            big_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 210000)
+            minified = pathlib.Path(tmp) / "bundle.jsonl"
+            minified.write_text('{"k":"' + ("a" * 40000) + '"}\n', encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"EOCC_STATE_DIR": str(pathlib.Path(tmp) / "s")}, clear=True):
+                for tool_name, args in (
+                    ("edit_file", {"Path": str(minified), "Target": "a", "Replacement": "b"}),
+                    ("write_file", {"Path": str(big_pdf), "Content": "x"}),
+                    ("run_command", {"CommandLine": "echo ok", "Path": str(big_pdf)}),
+                ):
+                    with self.subTest(tool_name=tool_name):
+                        res = eocc_guard.process_payload(
+                            {
+                                "hookEventName": "PreToolUse",
+                                "conversationId": "conv-under-75k",
+                                "transcriptPath": str(tpath),
+                                "toolCall": {"name": tool_name, "args": args},
+                            }
+                        )
+                        self.assertEqual(res, {"decision": "allow"})
+
+
+class TestTier2CircuitBreaker(unittest.TestCase):
+    def _write_state(
+        self, state_dir: pathlib.Path, conv_id: str, tokens: int, state: str = "hard_warned"
+    ) -> None:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / f"{conv_id}.json").write_text(
+            json.dumps({"state": state, "tokens": tokens}), encoding="utf-8"
+        )
+
+    def test_blocks_mutating_and_read_tools_via_state_and_transcript_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp) / "state"
+            tpath = pathlib.Path(tmp) / "transcript.jsonl"
+            _write_transcript_lines(tpath, [{"type": "PLANNER_RESPONSE", "input_tokens": 75000}])
+            normal_file = pathlib.Path(tmp) / "note.txt"
+            normal_file.write_text("hi\n", encoding="utf-8")
+
+            self._write_state(state_dir, "conv-state", 75000)
+
+            blocked_calls = [
+                ("edit_file", {"Path": str(normal_file), "Target": "hi", "Replacement": "bye"}),
+                ("run_command", {"CommandLine": "ls"}),
+                ("read_file", {"Path": str(normal_file)}),
+                ("view_file", {"AbsolutePath": str(normal_file)}),
+                ("write_file", {"Path": str(normal_file), "Content": "x"}),
+                ("write_to_file", {"TargetFile": str(normal_file), "CodeContent": "x"}),
+                ("replace_file_content", {"TargetFile": str(normal_file)}),
+            ]
+
+            with mock.patch.dict(os.environ, {"EOCC_STATE_DIR": str(state_dir)}, clear=True):
+                # 1) State file >= 75000
+                for name, args in blocked_calls:
+                    with self.subTest(source="state_file", tool=name):
+                        res = eocc_guard.process_payload(
+                            {
+                                "hookEventName": "PreToolUse",
+                                "conversationId": "conv-state",
+                                "toolCall": {"name": name, "args": args},
+                            }
+                        )
+                        self.assertEqual(res["decision"], "deny")
+                        self.assertIn("Tier-2 circuit breaker", res["reason"])
+                        self.assertIn('Model="pro"', res["reason"])
+
+                # 2) Transcript fallback when state file is absent
+                for name, args in blocked_calls:
+                    with self.subTest(source="transcript_fallback", tool=name):
+                        res = eocc_guard.process_payload(
+                            {
+                                "hookEventName": "PreToolUse",
+                                "conversationId": "conv-no-state",
+                                "transcriptPath": str(tpath),
+                                "toolCall": {"name": name, "args": args},
+                            }
+                        )
+                        self.assertEqual(res["decision"], "deny")
+                        self.assertIn("Tier-2 circuit breaker", res["reason"])
+
+                # 3) Claude & Gemini deny format spot-checks
+                claude_res = eocc_guard.process_payload(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "session_id": "conv-state",
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": str(normal_file)},
+                    }
+                )
+                self.assertEqual(
+                    claude_res["hookSpecificOutput"]["permissionDecision"], "deny"
+                )
+                self.assertIn(
+                    "Tier-2 circuit breaker",
+                    claude_res["hookSpecificOutput"]["permissionDecisionReason"],
+                )
+
+                gemini_res = eocc_guard.process_payload(
+                    {
+                        "hook_event_name": "BeforeTool",
+                        "conversationId": "conv-state",
+                        "tool_name": "run_shell_command",
+                        "tool_input": {"command": "ls"},
+                    }
+                )
+                self.assertEqual(gemini_res["decision"], "deny")
+                self.assertIn("Tier-2 circuit breaker", gemini_res["reason"])
+
+    def test_allows_handoff_latest_md_and_denies_other_or_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp) / "state"
+            self._write_state(state_dir, "conv-handoff", 80000)
+            abs_latest = str(pathlib.Path(tmp) / ".agents" / "handoffs" / "latest.md")
+
+            with mock.patch.dict(os.environ, {"EOCC_STATE_DIR": str(state_dir)}, clear=True):
+                for tool_name, arg_key, target, cwd in (
+                    ("write_file", "Path", ".agents/handoffs/latest.md", tmp),
+                    ("write_to_file", "TargetFile", ".agents/handoffs/latest.md", tmp),
+                    ("write_file", "Path", abs_latest, None),
+                    ("write_to_file", "TargetFile", abs_latest, None),
+                ):
+                    payload: dict = {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-handoff",
+                        "toolCall": {"name": tool_name, "args": {arg_key: target}},
+                    }
+                    if cwd is not None:
+                        payload["cwd"] = cwd
+                    with self.subTest(allowed=target, tool=tool_name):
+                        self.assertEqual(
+                            eocc_guard.process_payload(payload), {"decision": "allow"}
+                        )
+
+                for tool_name, arg_key, target in (
+                    ("write_file", "Path", ".agents/handoffs/other.md"),
+                    ("write_to_file", "TargetFile", ".agents/handoffs/other.md"),
+                    ("write_file", "Path", ".agents/handoffs/../latest.md"),
+                    ("write_file", "Path", "../latest.md"),
+                ):
+                    with self.subTest(denied=target, tool=tool_name):
+                        res = eocc_guard.process_payload(
+                            {
+                                "hookEventName": "PreToolUse",
+                                "conversationId": "conv-handoff",
+                                "cwd": tmp,
+                                "toolCall": {"name": tool_name, "args": {arg_key: target}},
+                            }
+                        )
+                        self.assertEqual(res["decision"], "deny")
+
+    def test_allows_relay_and_control_tools_past_75k(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp) / "state"
+            self._write_state(state_dir, "conv-relay", 90000)
+            with mock.patch.dict(os.environ, {"EOCC_STATE_DIR": str(state_dir)}, clear=True):
+                for tool_name in ("invoke_subagent", "send_message", "update_steps", "ask_question"):
+                    with self.subTest(tool=tool_name):
+                        res = eocc_guard.process_payload(
+                            {
+                                "hookEventName": "PreToolUse",
+                                "conversationId": "conv-relay",
+                                "toolCall": {"name": tool_name, "args": {}},
+                            }
+                        )
+                        self.assertEqual(res, {"decision": "allow"})
+
+    def test_grace_window_and_env_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp) / "state"
+            target = str(pathlib.Path(tmp) / "file.py")
+
+            # Grace window: 60000..74999 must NOT block
+            for tokens in (60000, 74999):
+                conv = f"conv-grace-{tokens}"
+                self._write_state(state_dir, conv, tokens)
+                with mock.patch.dict(os.environ, {"EOCC_STATE_DIR": str(state_dir)}, clear=True):
+                    with self.subTest(tokens=tokens):
+                        res = eocc_guard.process_payload(
+                            {
+                                "hookEventName": "PreToolUse",
+                                "conversationId": conv,
+                                "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                            }
+                        )
+                        self.assertEqual(res, {"decision": "allow"})
+
+            # >= 75000 bypassed by EOCC_ALLOW_PAST_HARD=1 and disabled by EOCC_HARD_REWARN_STEP=0
+            self._write_state(state_dir, "conv-over", 82000)
+            for env_extra in ({"EOCC_ALLOW_PAST_HARD": "1"}, {"EOCC_HARD_REWARN_STEP": "0"}):
+                with mock.patch.dict(
+                    os.environ,
+                    {"EOCC_STATE_DIR": str(state_dir), **env_extra},
+                    clear=True,
+                ):
+                    with self.subTest(env_extra=env_extra):
+                        res = eocc_guard.process_payload(
+                            {
+                                "hookEventName": "PreToolUse",
+                                "conversationId": "conv-over",
+                                "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                            }
+                        )
+                        self.assertEqual(res, {"decision": "allow"})
 
 
 if __name__ == "__main__":
